@@ -1,108 +1,191 @@
 #!/usr/bin/env bash
 
 # nl2bash - Natural Language to Bash Shell Function
-# https://github.com/nl2bash
-
-# Environment variable contract:
-# OPENROUTER_API_KEY (required): OpenRouter API Key
-# NL2BASH_MODEL (optional): Model to use (default: openai/gpt-4o-mini)
-# NL2BASH_KEYBIND (optional): Keybinding to trigger (default: \C-g)
-# NL2BASH_CONTEXT (optional): Set to 1 to include shell context (default: 0)
-# NL2BASH_CONTEXT_LINES (optional): Number of history lines to include (default: 10)
+# https://github.com/efobi-dev/nl2bash
 
 _NL2BASH_SYSTEM_PROMPT="You are a bash command generator. Convert the user's natural language input into a single, valid bash command. Output ONLY the command — no explanation, no markdown formatting, no code fences, no newlines. If the input is ambiguous, pick the most common interpretation."
+_NL2BASH_DEFAULT_MODEL="minimax/minimax-m2.5:free"
+_NL2BASH_DEFAULT_PROVIDER="openrouter"
+
+_nl2bash_load_config() {
+    # Defaults
+    _NL2BASH_PROVIDER="${NL2BASH_PROVIDER:-$_NL2BASH_DEFAULT_PROVIDER}"
+    _NL2BASH_API_KEY="${NL2BASH_API_KEY:-}"
+    _NL2BASH_MODEL="${NL2BASH_MODEL:-$_NL2BASH_DEFAULT_MODEL}"
+    _NL2BASH_KEYBIND="${NL2BASH_KEYBIND:-\C-g}"
+    _NL2BASH_CONTEXT="${NL2BASH_CONTEXT:-0}"
+    _NL2BASH_CONTEXT_LINES="${NL2BASH_CONTEXT_LINES:-10}"
+
+    if [ -f "$HOME/.nl2bashrc" ]; then
+        # Check permissions and read line by line securely
+        while IFS= read -r line || [ -n "$line" ]; do
+            # Skip comments and empty lines
+            [[ "$line" =~ ^#.*$ ]] && continue
+            [[ -z "$line" ]] && continue
+            
+            # Extract key and value safely without eval or source
+            if [[ "$line" =~ ^([A-Za-z0-9_]+)=\"?(.*)\"?$ ]]; then
+                local k="${BASH_REMATCH[1]}"
+                local v="${BASH_REMATCH[2]}"
+                # Remove trailing quotes if present
+                v="${v%\"}"
+                v="${v#\"}"
+                
+                # Only overwrite if env var is empty
+                case "$k" in
+                    NL2BASH_PROVIDER) [ -z "${NL2BASH_PROVIDER:-}" ] && _NL2BASH_PROVIDER="$v" ;;
+                    NL2BASH_API_KEY) [ -z "${NL2BASH_API_KEY:-}" ] && _NL2BASH_API_KEY="$v" ;;
+                    NL2BASH_MODEL) [ -z "${NL2BASH_MODEL:-}" ] && _NL2BASH_MODEL="$v" ;;
+                    NL2BASH_KEYBIND) [ -z "${NL2BASH_KEYBIND:-}" ] && _NL2BASH_KEYBIND="$v" ;;
+                    NL2BASH_CONTEXT) [ -z "${NL2BASH_CONTEXT:-}" ] && _NL2BASH_CONTEXT="$v" ;;
+                    NL2BASH_CONTEXT_LINES) [ -z "${NL2BASH_CONTEXT_LINES:-}" ] && _NL2BASH_CONTEXT_LINES="$v" ;;
+                esac
+            fi
+        done < "$HOME/.nl2bashrc"
+    else
+        # Only show this once per session
+        if [ -z "$_NL2BASH_SETUP_WARNED" ] && [ -t 0 ] && [ -t 1 ]; then
+            echo -e "\n[nl2bash] Welcome! Run \`nl2bash --setup\` to configure your API key and preferences." >&2
+            export _NL2BASH_SETUP_WARNED=1
+        fi
+    fi
+}
 
 _nl2bash_check_deps() {
     if ! command -v curl >/dev/null 2>&1; then
-        echo -e "\n[nl2bash] Required dependency 'curl' not found." >&2
+        echo -e "\n[nl2bash] 'curl' not found. Please install it." >&2
         return 1
     fi
     if ! command -v jq >/dev/null 2>&1; then
-        echo -e "\n[nl2bash] Required dependency 'jq' not found. Install it and retry." >&2
+        if [ -f /etc/debian_version ] || [ -f /etc/lsb-release ]; then
+            echo -e "\n[nl2bash] 'jq' not found. Install: sudo apt install jq" >&2
+        elif [ "$(uname)" = "Darwin" ]; then
+            echo -e "\n[nl2bash] 'jq' not found. Install: brew install jq" >&2
+        else
+            echo -e "\n[nl2bash] 'jq' not found. Install from: https://jqlang.github.io/jq/download/" >&2
+        fi
         return 1
     fi
-    if [ -z "${OPENROUTER_API_KEY:-}" ]; then
-        echo -e "\n[nl2bash] OPENROUTER_API_KEY not set. Run: export OPENROUTER_API_KEY=your_key" >&2
+    _nl2bash_load_config
+    if [ -z "$_NL2BASH_API_KEY" ]; then
+        echo -e "\n[nl2bash] No API key configured. Run: nl2bash --setup" >&2
         return 1
     fi
     return 0
 }
 
 _nl2bash_call_api() {
-    local prompt="$1"
-    local model="${NL2BASH_MODEL:-openai/gpt-4o-mini}"
+    local query="$1"
     
-    # Construct JSON payload
-    local json_payload
-    json_payload=$(jq -n \
-        --arg prompt "$prompt" \
-        --arg model "$model" \
-        --arg system "$_NL2BASH_SYSTEM_PROMPT" \
-        '{
-            model: $model,
-            messages: [
-                { role: "system", content: $system },
-                { role: "user", content: $prompt }
-            ]
-        }')
-
-    # Send API request, save HTTP code and body separately
+    local provider="$_NL2BASH_PROVIDER"
+    local model="$_NL2BASH_MODEL"
+    local system_prompt="$_NL2BASH_SYSTEM_PROMPT"
+    local api_key="$_NL2BASH_API_KEY"
+    
+    local endpoint=""
+    local auth_header=""
+    local extra_header=""
+    local json_payload=""
+    
+    if [ "$provider" = "openrouter" ] || [ "$provider" = "openai" ]; then
+        if [ "$provider" = "openrouter" ]; then
+            endpoint="https://openrouter.ai/api/v1/chat/completions"
+        else
+            endpoint="https://api.openai.com/v1/chat/completions"
+        fi
+        auth_header="Authorization: Bearer $api_key"
+        json_payload=$(jq -n --arg model "$model" --arg system "$system_prompt" --arg query "$query" \
+            '{model: $model, messages: [{role: "system", content: $system}, {role: "user", content: $query}]}')
+    elif [ "$provider" = "anthropic" ]; then
+        endpoint="https://api.anthropic.com/v1/messages"
+        auth_header="x-api-key: $api_key"
+        extra_header="anthropic-version: 2023-06-01"
+        json_payload=$(jq -n --arg model "$model" --arg system "$system_prompt" --arg query "$query" \
+            '{model: $model, max_tokens: 1024, system: $system, messages: [{role: "user", content: $query}]}')
+    else
+        echo -ne "\n[nl2bash] Unknown provider '$provider'. Supported: openrouter, anthropic, openai\n" >&2
+        return 1
+    fi
+    
     local temp_body
     temp_body=$(mktemp)
     
     local http_code
-    http_code=$(curl -s -w "%{http_code}" -X POST \
-        -H "Authorization: Bearer ${OPENROUTER_API_KEY:-}" \
-        -H "HTTP-Referer: https://github.com/nl2bash" \
-        -H "Content-Type: application/json" \
-        -d "$json_payload" \
-        "https://openrouter.ai/api/v1/chat/completions" \
-        -o "$temp_body")
-
-    if [ "$http_code" -ne 200 ]; then
-        echo -ne "\n[nl2bash] API error ($http_code). Check your key.\n" >&2
+    if [ -n "$extra_header" ]; then
+        http_code=$(curl -s -w "%{http_code}" -X POST \
+            -H "$auth_header" -H "$extra_header" \
+            -H "HTTP-Referer: https://github.com/efobi-dev/nl2bash" \
+            -H "Content-Type: application/json" \
+            -d "$json_payload" "$endpoint" -o "$temp_body")
+    else
+        http_code=$(curl -s -w "%{http_code}" -X POST \
+            -H "$auth_header" \
+            -H "HTTP-Referer: https://github.com/efobi-dev/nl2bash" \
+            -H "Content-Type: application/json" \
+            -d "$json_payload" "$endpoint" -o "$temp_body")
+    fi
+    
+    if grep -q "Rate limit" "$temp_body" 2>/dev/null || [ "$http_code" = "429" ]; then
+        echo -ne "\n[nl2bash] API error (429 Rate limited). Try again shortly.\n" >&2
+        rm -f "$temp_body"
+        return 1
+    elif [ "$http_code" = "401" ]; then
+        echo -ne "\n[nl2bash] API error (401). Check your key in ~/.nl2bashrc\n" >&2
+        rm -f "$temp_body"
+        return 1
+    elif [ "$http_code" -ne 200 ]; then
+        echo -ne "\n[nl2bash] API error ($http_code). \n" >&2
         rm -f "$temp_body"
         return 1
     fi
-
-    # Parse response
-    local command
-    command=$(jq -r '.choices[0].message.content // empty' < "$temp_body")
+    
+    local command=""
+    if [ "$provider" = "openrouter" ] || [ "$provider" = "openai" ]; then
+        command=$(jq -r '.choices[0].message.content // empty' < "$temp_body")
+    elif [ "$provider" = "anthropic" ]; then
+        command=$(jq -r '.content[0].text // empty' < "$temp_body")
+    fi
     rm -f "$temp_body"
-
+    
     if [ -z "$command" ] || [ "$command" = "null" ]; then
-        echo -ne "\n[nl2bash] API error (empty response).\n" >&2
+        echo -ne "\n[nl2bash] API returned empty response. Try a different model.\n" >&2
         return 1
     fi
-
-    # Return command via stdout
+    
     echo -n "$command"
     return 0
 }
 
 _nl2bash_invoke() {
     local query="$1"
-
-    # Context enrichment (Phase 5)
-    if [ "${NL2BASH_CONTEXT:-0}" = "1" ]; then
+    
+    local piped_content=""
+    if [ ! -t 0 ]; then
+        piped_content=$(head -c 2000)
+    fi
+    
+    if [ "$_NL2BASH_CONTEXT" = "1" ]; then
         local context="Current directory: $PWD"
-        local history_lines="${NL2BASH_CONTEXT_LINES:-10}"
-        
-        # Grab history depending on shell
+        local history_lines="${_NL2BASH_CONTEXT_LINES:-10}"
         local recent_history=""
         if [ -n "${ZSH_VERSION:-}" ]; then
             recent_history=$(fc -l -$history_lines 2>/dev/null | sed 's/^[ \t]*[0-9*]*[ \t]*//')
         elif [ -n "${BASH_VERSION:-}" ]; then
             recent_history=$(history $history_lines | sed 's/^[ \t]*[0-9*]*[ \t]*//')
         fi
-        
         if [ -n "$recent_history" ]; then
             context="$context\nRecent commands:\n$recent_history"
         fi
-        
         query="Context:\n$context\n\nTask: $query"
     fi
-
+    
+    if [ -n "$piped_content" ]; then
+        query="$query\n\nPiped input:\n$piped_content"
+        if [ ${#piped_content} -ge 2000 ]; then
+            query="$query\n(Note: piped input was truncated to 2000 chars)"
+        fi
+    fi
+    
     _nl2bash_call_api "$query"
 }
 
@@ -112,15 +195,18 @@ _nl2bash_zsh_widget() {
 
     _nl2bash_check_deps || { zle -I; return 1; }
     
-    # Phase 4: loading indicator
     zle -R "[thinking…] $orig_buffer"
     
     local stderr_tmp
     stderr_tmp=$(mktemp)
     
+    trap 'BUFFER="$orig_buffer"; zle -R; rm -f "$stderr_tmp"; return 1' INT
+
     local cmd
-    cmd=$(_nl2bash_invoke "$orig_buffer" 2> "$stderr_tmp")
+    cmd=$(_nl2bash_invoke "$orig_buffer" </dev/tty 2> "$stderr_tmp")
     local ret=$?
+
+    trap - INT
     
     if [ $ret -eq 0 ]; then
         BUFFER="$cmd"
@@ -150,14 +236,16 @@ _nl2bash_bash_bind() {
         return 1
     fi
     
-    # Phase 4: loading indicator inline
     echo -ne "\r\e[K[thinking...] $orig_line" >&2
     
+    trap 'READLINE_LINE="$orig_line"; READLINE_POINT="$orig_point"; echo -ne "\r\e[K" >&2; rm -f "$stderr_tmp"; return 1' INT
+
     local cmd
-    cmd=$(_nl2bash_invoke "$orig_line" 2> "$stderr_tmp")
+    cmd=$(_nl2bash_invoke "$orig_line" </dev/tty 2> "$stderr_tmp")
     local ret=$?
     
-    # Clear thinking indicator
+    trap - INT
+
     echo -ne "\r\e[K" >&2
 
     if [ $ret -eq 0 ]; then
@@ -176,20 +264,21 @@ _nl2bash_bash_bind() {
 
 nl2bash() {
     case "$1" in
-        --install)
-            local script_dir
-            if [ -n "${BASH_VERSION:-}" ]; then
-                script_dir="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
-            elif [ -n "${ZSH_VERSION:-}" ]; then
-                script_dir="$( cd "$( dirname "${(%):-%x}" )" &> /dev/null && pwd )"
+        --setup)
+            if [ -f "$(dirname "${BASH_SOURCE[0]:-${(%):-%x}}")/install.sh" ]; then
+                "$(dirname "${BASH_SOURCE[0]:-${(%):-%x}}")/install.sh" --setup-only
+            elif [ -f "$HOME/.nl2bash/install.sh" ]; then
+                "$HOME/.nl2bash/install.sh" --setup-only
             else
-                script_dir="$PWD"
+                bash -c "$(curl -fsSL https://raw.githubusercontent.com/efobi-dev/nl2bash/main/install.sh)" "" --setup-only
             fi
-            
-            echo "Add this to your ~/.bashrc or ~/.zshrc:"
-            echo ""
-            echo "export OPENROUTER_API_KEY=\"your_key_here\""
-            echo "source \"$script_dir/nl2bash.sh\""
+            ;;
+        --config)
+            if [ ! -f "$HOME/.nl2bashrc" ]; then
+                echo -e "NL2BASH_PROVIDER=\"openrouter\"\nNL2BASH_API_KEY=\"\"\nNL2BASH_MODEL=\"minimax/minimax-m2.5:free\"\nNL2BASH_KEYBIND=\"\\C-g\"\nNL2BASH_CONTEXT=\"0\"\nNL2BASH_CONTEXT_LINES=\"10\"" > "$HOME/.nl2bashrc"
+                chmod 600 "$HOME/.nl2bashrc"
+            fi
+            ${EDITOR:-nano} "$HOME/.nl2bashrc"
             ;;
         --test)
             shift
@@ -202,29 +291,54 @@ nl2bash() {
             _nl2bash_invoke "$*"
             echo ""
             ;;
-        --model)
-            if [ "$2" = "list" ] || [ "$2" = "" ]; then
-                _nl2bash_check_deps || return 1
+        --models)
+            _nl2bash_load_config
+            local provider="$_NL2BASH_PROVIDER"
+            if [ "$provider" = "openrouter" ]; then
                 echo "Fetching models from OpenRouter..."
                 curl -s https://openrouter.ai/api/v1/models | jq -r '.data[].id' | sort
+            elif [ "$provider" = "anthropic" ]; then
+                echo "Anthropic models:"
+                echo "claude-3-5-sonnet-latest"
+                echo "claude-3-5-haiku-latest"
+                echo "claude-3-opus-latest"
+            elif [ "$provider" = "openai" ]; then
+                echo "OpenAI models:"
+                echo "gpt-4o"
+                echo "gpt-4o-mini"
+                echo "o1-preview"
+                echo "o1-mini"
+            fi
+            ;;
+        --version)
+            if [ -f "$(dirname "${BASH_SOURCE[0]:-${(%):-%x}}")/.version" ]; then
+                cat "$(dirname "${BASH_SOURCE[0]:-${(%):-%x}}")/.version"
+            elif [ -f "$HOME/.nl2bash/.version" ]; then
+                cat "$HOME/.nl2bash/.version"
             else
-                echo "Usage: nl2bash --model list"
+                echo "Version info not found. (v1.1)"
             fi
             ;;
         *)
-            echo "Usage: nl2bash [--install | --test <query> | --model list]"
+            if [ ! -t 0 ] && [ -n "$1" ]; then
+                _nl2bash_check_deps || return 1
+                _nl2bash_invoke "$*"
+                echo ""
+            else
+                echo "Usage: nl2bash [--setup | --config | --test <query> | --models | --version]"
+                echo "       Or pipe content: cat file.log | nl2bash \"what's wrong?\""
+            fi
             ;;
     esac
 }
 
 _nl2bash_setup() {
-    local keybind="${NL2BASH_KEYBIND:-\C-g}"
+    _nl2bash_load_config
     if [ -n "${ZSH_VERSION:-}" ]; then
         zle -N _nl2bash_zsh_widget
-        bindkey "$keybind" _nl2bash_zsh_widget
+        bindkey "$_NL2BASH_KEYBIND" _nl2bash_zsh_widget
     elif [ -n "${BASH_VERSION:-}" ]; then
-        # bind -x requires a specific format in bash
-        bind -x "\"$keybind\": _nl2bash_bash_bind" 2>/dev/null || true
+        bind -x "\"$_NL2BASH_KEYBIND\": _nl2bash_bash_bind" 2>/dev/null || true
     fi
 }
 
